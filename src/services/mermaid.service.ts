@@ -1,4 +1,4 @@
-import nodeHtmlToImage from 'node-html-to-image';
+import { renderPng } from './browser';
 import logger from '../utils/logger';
 
 export type MermaidDiagramType =
@@ -35,47 +35,28 @@ export class MermaidService {
       <!DOCTYPE html>
       <html>
       <head>
-        <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
         <style>
           body {
             margin: 0;
             padding: 20px;
-            background-color: ${backgroundColor};
+            background-color: ${/^#[a-f0-9]{3,8}$/i.test(backgroundColor) ? backgroundColor : '#fff'};
             display: flex;
             justify-content: center;
           }
           .mermaid {
-            max-width: ${width}px;
+            max-width: ${Number(width)}px;
           }
         </style>
       </head>
       <body>
         <div class="mermaid">
-          ${mermaidCode}
         </div>
-        <script>
-          mermaid.initialize({ 
-            startOnLoad: true,
-            theme: '${theme}',
-            flowchart: { curve: 'basis' },
-            securityLevel: 'loose'
-          });
-        </script>
       </body>
       </html>
     `;
 
         try {
-            const image = await nodeHtmlToImage({
-                html,
-                quality: 100,
-                type: 'png',
-                puppeteerArgs: {
-                    args: ['--no-sandbox', '--disable-setuid-sandbox']
-                },
-                encoding: 'base64',
-                waitUntil: 'networkidle0'
-            });
+            const image = await renderPng(html, { code: mermaidCode, theme });
 
             return `data:image/png;base64,${image}`;
         } catch (error: any) {

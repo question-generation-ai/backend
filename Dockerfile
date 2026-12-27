@@ -2,7 +2,7 @@
 # Question Generator - Clean Production Build
 # ============================================
 
-FROM node:18-slim
+FROM node:22-bookworm-slim
 
 WORKDIR /app
 
@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y \
     libgif-dev \
     librsvg2-dev \
     bzip2 \
+    libnss3 libatk-bridge2.0-0 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2 libcups2 fonts-liberation \
     wget \
     libcairo2 \
     libpango-1.0-0 \

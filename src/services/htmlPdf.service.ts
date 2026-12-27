@@ -1,5 +1,4 @@
-import puppeteer from 'puppeteer';
-import fs from 'fs';
+import { launchBrowser } from './browser';
 import {
   deckHandout,
   escapeText,
@@ -12,20 +11,11 @@ export type { PDFOptions, QuestionData } from './academicPaper';
 
 export class HtmlPdfService {
   private static async renderPdf(html: string, label: string): Promise<Buffer> {
-    // Preserve configured or bundled Chromium. Windows dev machines may
-    // have skipped the Puppeteer download but already have Chrome.
-    const useSystemChrome =
-      process.platform === 'win32' &&
-      !process.env.PUPPETEER_EXECUTABLE_PATH &&
-      !fs.existsSync(puppeteer.executablePath());
-    const browser = await puppeteer.launch({
-      headless: true,
-      ...(useSystemChrome ? { channel: 'chrome' as const } : {}),
-      args: process.platform === 'win32' ? [] : ['--no-sandbox', '--disable-setuid-sandbox'],
-    });
+    const browser = await launchBrowser();
     try {
       const page = await browser.newPage();
-      await page.setContent(html, { waitUntil: 'networkidle0' });
+      await page.setContent(html, { waitUntil: 'load' });
+      await page.evaluate(() => document.fonts.ready.then(() => true));
       return Buffer.from(
         await page.pdf({
           format: 'A4',

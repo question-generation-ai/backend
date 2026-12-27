@@ -61,7 +61,8 @@ export class OpenAIService {
         );
         logger.info('OpenAI API success');
         if (options.preview && response.data?.pipe) {
-          if (response.headers?.['content-type']?.includes('application/json')) {
+          const contentType = response.headers?.['content-type'];
+          if (typeof contentType === 'string' && contentType.includes('application/json')) {
             let body = '';
             response.data.setEncoding('utf8');
             for await (const chunk of response.data) body += chunk;

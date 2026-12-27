@@ -1,5 +1,6 @@
+import { escapeText } from './academicPaper';
 import katex from 'katex';
-import nodeHtmlToImage from 'node-html-to-image';
+import { renderPng } from './browser';
 import logger from '../utils/logger';
 
 export class LatexService {
@@ -14,14 +15,14 @@ export class LatexService {
                 throwOnError: false,
                 errorColor: '#cc0000',
                 strict: 'warn',
-                trust: true,
+                trust: false,
                 macros: {
                     "\\f": "#1f(#2)"
                 }
             });
         } catch (error: any) {
             logger.error(`LaTeX rendering failed: ${error.message}`);
-            return `<span class="katex-error">LaTeX Error: ${error.message}</span>`;
+            return `<span class="katex-error">LaTeX Error: ${escapeText(error.message)}</span>`;
         }
     }
 
@@ -47,20 +48,19 @@ export class LatexService {
       <!DOCTYPE html>
       <html>
       <head>
-        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
         <style>
           body {
             margin: 0;
             padding: 20px;
-            background-color: ${backgroundColor};
+            background-color: ${/^#[a-f0-9]{3,8}$/i.test(backgroundColor) ? backgroundColor : '#fff'};
             display: flex;
             justify-content: center;
             align-items: center;
             min-height: 100px;
           }
           .katex {
-            font-size: ${fontSize}px;
-            color: ${color};
+            font-size: ${Number(fontSize)}px;
+            color: ${/^#[a-f0-9]{3,8}$/i.test(color) ? color : '#000'};
           }
         </style>
       </head>
@@ -71,15 +71,7 @@ export class LatexService {
     `;
 
         try {
-            const image = await nodeHtmlToImage({
-                html: fullHtml,
-                quality: 100,
-                type: 'png',
-                puppeteerArgs: {
-                    args: ['--no-sandbox', '--disable-setuid-sandbox']
-                },
-                encoding: 'base64'
-            });
+            const image = await renderPng(fullHtml);
 
             return `data:image/png;base64,${image}`;
         } catch (error: any) {
@@ -98,7 +90,6 @@ export class LatexService {
       <!DOCTYPE html>
       <html>
       <head>
-        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
         <style>
           body {
             margin: 0;
@@ -124,22 +115,14 @@ export class LatexService {
         </style>
       </head>
       <body>
-        ${title ? `<div class="title">${title}</div>` : ''}
+        ${title ? `<div class="title">${escapeText(title)}</div>` : ''}
         ${equationHtml}
       </body>
       </html>
     `;
 
         try {
-            const image = await nodeHtmlToImage({
-                html: fullHtml,
-                quality: 100,
-                type: 'png',
-                puppeteerArgs: {
-                    args: ['--no-sandbox', '--disable-setuid-sandbox']
-                },
-                encoding: 'base64'
-            });
+            const image = await renderPng(fullHtml);
 
             return `data:image/png;base64,${image}`;
         } catch (error: any) {
