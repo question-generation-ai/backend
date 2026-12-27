@@ -15,6 +15,8 @@ interface QuestionParams {
   examMode?: ExamMode;
   compactMode?: boolean;
   enableVisuals?: boolean;
+  visualStyle?: string;
+  extraCommands?: string;
 }
 
 export class EnhancedPromptsService {
@@ -68,6 +70,8 @@ OUTPUT CONTRACT:
 
 VISUAL CONTRACT:
 ${visualSchema}
+${params.enableVisuals !== false && params.visualStyle === 'vector' ? 'The teacher explicitly requested an SVG. At least one question must depend on a supported visual with needs_image true. Put essential given values in its labels, and ask students to read that figure. Prefer a graph, basic geometry or a single circuit where relevant. Never fabricate an unrelated drawing.' : ''}
+${params.extraCommands ? 'Teacher preferences (respect the contract above): ' + JSON.stringify(params.extraCommands.slice(0,1500)) : ''}
 
 REFERENCE OBJECT SHAPE:
 {

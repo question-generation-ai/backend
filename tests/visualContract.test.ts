@@ -520,3 +520,42 @@ describe('SVG studio and figure accuracy',()=>{
  expect(q.visual).toBeUndefined()
  })
 })
+
+describe('EDU diagram controls', () => {
+  it('passes teacher instructions and requests an SVG only in vector mode', () => {
+    const params = {
+      subject: 'Physics', chapter: 'Electricity', difficulty: 'medium', type: 'multiple-choice',
+      count: 1, visualStyle: 'vector', extraCommands: 'Compare two parallel loads.',
+    };
+    const prompt = EnhancedPromptsService.buildAdvancedPrompt(params);
+    expect(prompt).toContain('Compare two parallel loads.');
+    expect(prompt).toContain('At least one question');
+    const off = EnhancedPromptsService.buildAdvancedPrompt({ ...params, enableVisuals: false });
+    expect(off).toContain('Text-only questions');
+    expect(off).not.toContain('At least one question');
+  });
+
+  it('retries a missing required visual instead of delivering a text-only result', async () => {
+    const base = {
+      type: 'multiple-choice', options: ['1','2','3','4'], correct_answer: '2',
+      difficulty_score: 3, question: 'What is one plus one?', needs_image: false,
+    };
+    const graph = {
+      ...base, question: 'Read the slope from the line shown.', needs_image: true,
+      image_spec: { type: 'coordinate_graph', elements: ['grid','line'], labels: [], data: { coefficients: [2,1] } },
+    };
+    GeminiAIService.generateContent.mockReset();
+    for (const q of [base, graph]) {
+      GeminiAIService.generateContent.mockResolvedValueOnce({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ questions: [q] }) }] } }],
+      });
+    }
+    const res = await request(app).post('/api/v1/questions/generate').send({
+      subject: 'Mathematics', chapter: 'Graphs', difficulty: 'medium', type: 'multiple-choice',
+      count: 1, enableVisuals: true, visualStyle: 'vector',
+    });
+    expect(res.status).toBe(200);
+    expect(GeminiAIService.generateContent).toHaveBeenCalledTimes(2);
+    expect(res.body.questions[0].imageUrl).toMatch(/^data:image\/svg\+xml;base64,/);
+  });
+});

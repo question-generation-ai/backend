@@ -1008,6 +1008,17 @@ export async function generateQuestions(params: any, retryCount = 0, preview?: P
       };
     }
 
+    // A vector request should never silently become a text-only worksheet.
+    if (params.enableVisuals !== false && params.visualStyle === 'vector' &&
+        !questions.some((q: any) => q.needs_image && q.image_spec)) {
+      if (retryCount < MAX_RETRIES && budget.remaining > 0) {
+        return generateQuestions({ ...params, _previousIssues: [
+          'Generate a supported diagram question with a valid image_spec. The student must read the figure.'
+        ] }, retryCount + 1, preview, budget, signal);
+      }
+      return { questions: [], metadata: { source: 'error', error: 'No supported diagram. Try a graph, circuit or geometry topic, or choose automatic diagrams.' }, cache_info: cacheInfo };
+    }
+
     // Validate questions
     const { valid, invalid, validationResults } = await validateAndFilterQuestions(questions, params);
 
@@ -1067,7 +1078,7 @@ export async function generateQuestions(params: any, retryCount = 0, preview?: P
       });
     }
 
-    if (!valid.length) {
+    if (!valid.length || (params.enableVisuals !== false && params.visualStyle === 'vector' && !valid.some(q => q.needs_image))) {
       return { questions: [], metadata: { source: 'error', error: 'No questions passed validation' }, cache_info: cacheInfo };
     }
 
