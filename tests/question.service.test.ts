@@ -7,16 +7,6 @@ jest.mock('../src/utils/logger', () => ({
   },
 }));
 
-jest.mock('../src/utils/redisClient', () => ({
-  __esModule: true,
-  default: {
-    isOpen: false,
-    on: jest.fn(),
-    connect: jest.fn(),
-    quit: jest.fn(),
-  },
-}));
-
 jest.mock('@prisma/client', () => ({
   PrismaClient: jest.fn().mockImplementation(() => ({
     question: {
@@ -323,6 +313,23 @@ describe('generateQuestions parse failure handling', () => {
     expect(GeminiAIService.generateContent).toHaveBeenCalledTimes(3);
   });
 
+  it('does not report a failed sub-batch as a successful partial question set', async () => {
+    GeminiAIService.generateContent.mockResolvedValue({
+      candidates: [{ content: { parts: [{ text: '[{"question":' }] } }],
+    });
+    const { generateMixedQuestions } = await import('../src/services/question.service');
+    const preview = jest.fn();
+    const result = await generateMixedQuestions({
+      subject: 'Physics', chapter: 'Motion', difficulty: 'medium',
+      questionTypes: [{ type: 'multiple-choice', count: 5 }],
+    }, preview);
+    expect(result.metadata.source).toBe('error');
+    expect(result.questions).toEqual([]);
+    expect(preview).not.toHaveBeenCalled();
+    // Two batches are already in flight. Each is capped at three attempts.
+    expect(GeminiAIService.generateContent).toHaveBeenCalledTimes(6);
+  });
+
   it('does not falsely fail mixed generation when a batch returns a valid single object response', async () => {
     GeminiAIService.generateContent
       .mockResolvedValueOnce({
@@ -384,5 +391,48 @@ describe('generateQuestions parse failure handling', () => {
     expect(result.metadata.source).toBe('ai');
     expect(result.questions).toHaveLength(2);
     expect(GeminiAIService.generateContent).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('parallel question generation', () => {
+  beforeEach(() => { GeminiAIService.generateContent.mockReset(); });
+
+  it('caps parallelism at three and merges out-of-order batches in order', async () => {
+    const { generateMixedQuestions } = await import('../src/services/question.service');
+    const releases: (() => void)[] = [];
+    GeminiAIService.generateContent.mockImplementation(() => new Promise(resolve => {
+      const number = releases.length + 1;
+      releases.push(() => resolve({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({
+          questions: [{ type: 'long-answer', question: 'Describe motion example ' + number + '?',
+            correct_answer: 'A constant velocity.', difficulty_score: 3, explanation: 'No acceleration.' }]
+        }) }] } }]
+      }));
+    }));
+    const preview = jest.fn();
+    const pending = generateMixedQuestions({
+      subject: 'Physics', chapter: 'Motion', difficulty: 'medium',
+      questionTypes: [{ type: 'long-answer', count: 4 }],
+    }, preview);
+    expect(releases).toHaveLength(3);
+    releases[1]();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(preview).toHaveBeenCalledWith(1, 'Describe motion example 2?');
+    expect(releases).toHaveLength(4);
+    releases[3]();
+    releases[2]();
+    releases[0]();
+    const result = await pending;
+    expect(result.questions.map(q => q.question)).toEqual([1, 2, 3, 4].map(i => 'Describe motion example ' + i + '?'));
+  });
+
+  it('does not repeat a provider failure in the question service', async () => {
+    const { generateQuestions } = await import('../src/services/question.service');
+    GeminiAIService.generateContent.mockRejectedValue(new Error('Invalid API key'));
+    const result = await generateQuestions({
+      subject: 'Physics', chapter: 'Motion', difficulty: 'medium', type: 'short-answer', count: 1,
+    });
+    expect(result.metadata.source).toBe('error');
+    expect(GeminiAIService.generateContent).toHaveBeenCalledTimes(1);
   });
 });

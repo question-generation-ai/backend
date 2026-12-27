@@ -1,6 +1,5 @@
 import { PrismaClient } from '@prisma/client';
 import { GeminiAIService } from './ai.service';
-import redisClient from '../utils/redisClient';
 import crypto from 'crypto';
 import logger from '../utils/logger';
 import { OpenAIService } from './openai.service';
@@ -118,7 +117,7 @@ function getGenerationOptions(params: any) {
   const heavy = ['case-study', 'problem-solving', 'long-answer', 'reasoning-based', 'application-based'].includes(type);
 
   return {
-    // gpt-5.6-luna only supports default temperature (1) — omitted intentionally.
+    // gpt-5.6-luna only supports default temperature (1) â€” omitted intentionally.
     maxTokens: heavy ? Math.min(1800, 700 + count * 350) : Math.min(2200, 500 + count * 220),
   };
 }
@@ -834,22 +833,54 @@ async function saveQuestionsToDatabase(questions: any[], params: any): Promise<a
   return savedQuestions;
 }
 
-export async function generateQuestions(params: any, retryCount: number = 0): Promise<{
+type Preview = (index: number, text: string) => void;
+
+// One pool per request, even when several types have multiple batches.
+async function runBatches(batches: any[], preview?: Preview, signal?: AbortSignal) {
+  const results: Awaited<ReturnType<typeof generateQuestions>>[] = [];
+  let next = 0;
+  let offset = 0;
+  const starts = batches.map(batch => {
+    const start = offset;
+    offset += batch.count;
+    return start;
+  });
+  async function worker() {
+    while (next < batches.length && !signal?.aborted) {
+      const i = next++;
+      const batch = batches[i];
+      const emit = preview && ((position: number, text: string) => {
+        if (!signal?.aborted && position < batch.count) preview(starts[i] + position, text);
+      });
+      const result = await generateQuestions(batch, 0, emit, { remaining: 3 }, signal);
+      results[i] = result;
+      if (result.metadata.source === 'error') {
+        next = batches.length;
+        return;
+      }
+      if (emit) result.questions.forEach((q, index) => emit(index, q.question));
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(3, batches.length) }, worker));
+  if (signal?.aborted) throw new Error('Generation cancelled');
+  return results;
+}
+
+export async function generateQuestions(params: any, retryCount = 0, preview?: Preview, budget = { remaining: 3 }, signal?: AbortSignal): Promise<{
   questions: any[];
   metadata: any;
   cache_info: any;
   debug?: any;
 }> {
-  const MAX_RETRIES = 2;
-  const batchRequests = retryCount === 0 ? createBatchRequests(params) : [params];
+  const MAX_RETRIES = Math.min(2, retryCount + budget.remaining - 1);
+  const batchRequests = retryCount === 0 && !params._batchMeta ? createBatchRequests(params) : [params];
 
   if (retryCount === 0 && batchRequests.length > 1) {
     logger.info(`[QuestionGen] Splitting request into ${batchRequests.length} batches for ${params.type}`);
 
-    const batchResults = [];
-    for (const batchParams of batchRequests) {
-      batchResults.push(await generateQuestions(batchParams, 0));
-    }
+    const batchResults = await runBatches(batchRequests, preview, signal);
+    const failed = batchResults.find(batch => batch.metadata.source === 'error');
+    if (failed) return failed;
 
     const mergedQuestions = batchResults.flatMap((result) => result.questions || []);
     const validationStats = batchResults.map((result) => result.metadata?.validation).filter(Boolean);
@@ -887,23 +918,16 @@ export async function generateQuestions(params: any, retryCount: number = 0): Pr
   const cacheKey = getCacheKey(params);
   let cacheInfo = { hit: false, key: cacheKey };
 
-  const canReadCache = typeof (redisClient as any)?.get === 'function';
-  if (canReadCache) {
-    const cached = await (redisClient as any).get(cacheKey);
-    if (cached) {
-      logger.info(`Cache hit for key: ${cacheKey}`);
-      cacheInfo.hit = true;
-      return { questions: JSON.parse(cached), metadata: {}, cache_info: cacheInfo };
-    }
-  }
-
-  logger.info(`Cache miss for key: ${cacheKey}`);
-
   try {
     // Select provider
     const provider = (params.provider || '').toLowerCase();
     let prompt = buildPrompt(params);
-    const generationOptions = getGenerationOptions(params);
+    const generationOptions = { ...getGenerationOptions(params), preview, budget, signal };
+    const batch = params._batchMeta;
+    if (batch?.total > 1) {
+      prompt += "\nThis is part " + batch.index + " of " + batch.total +
+        ". Use distinct examples and contexts for this part. Generate exactly " + params.count + " questions.";
+    }
 
     // If this is a retry, add specific instructions to fix previous issues
     if (retryCount > 0 && params._previousIssues) {
@@ -930,7 +954,7 @@ export async function generateQuestions(params: any, retryCount: number = 0): Pr
     if (questions.length === 0 || (questions.length === 1 && questions[0].error)) {
       logger.warn('AI response parsing failed');
 
-      if (retryCount < MAX_RETRIES) {
+      if (retryCount < MAX_RETRIES && budget.remaining > 0) {
         // Extract error details if available
         const errorDetails = questions[0]?.details || 'Unknown parsing error';
 
@@ -944,7 +968,7 @@ export async function generateQuestions(params: any, retryCount: number = 0): Pr
             'Ensure output is a valid JSON array with properly closed strings and objects',
             'Keep responses concise to avoid truncation - prioritize quality over quantity'
           ]
-        }, retryCount + 1);
+        }, retryCount + 1, preview, budget, signal);
       }
 
       return {
@@ -965,18 +989,18 @@ export async function generateQuestions(params: any, retryCount: number = 0): Pr
     logger.info(`Validation: ${valid.length} valid, ${invalid.length} invalid questions`);
 
     // If all questions failed validation and we have retries left, regenerate
-    if (valid.length === 0 && invalid.length > 0 && retryCount < MAX_RETRIES) {
+    if (valid.length === 0 && invalid.length > 0 && retryCount < MAX_RETRIES && budget.remaining > 0) {
       const issues = extractValidationIssues(invalid);
       logger.info(`All questions failed validation. Retrying with corrections (attempt ${retryCount + 1}/${MAX_RETRIES})`);
 
       return generateQuestions({
         ...params,
         _previousIssues: issues
-      }, retryCount + 1);
+      }, retryCount + 1, preview, budget, signal);
     }
 
     // If high failure rate (>50%) and we have retries left, regenerate the failed portion
-    if (invalid.length > questions.length * 0.5 && retryCount < MAX_RETRIES) {
+    if (invalid.length > questions.length * 0.5 && retryCount < MAX_RETRIES && budget.remaining > 0) {
       const issues = extractValidationIssues(invalid);
       logger.warn(`High validation failure rate: ${invalid.length}/${questions.length}. Retrying with corrections.`);
 
@@ -987,7 +1011,7 @@ export async function generateQuestions(params: any, retryCount: number = 0): Pr
           ...params,
           count: missingCount,
           _previousIssues: issues
-        }, retryCount + 1);
+        }, retryCount + 1, undefined, budget, signal);
 
         // Combine valid questions with supplemental ones
         if (supplementResult.questions && supplementResult.questions.length > 0) {
@@ -1018,6 +1042,10 @@ export async function generateQuestions(params: any, retryCount: number = 0): Pr
       });
     }
 
+    if (!valid.length) {
+      return { questions: [], metadata: { source: 'error', error: 'No questions passed validation' }, cache_info: cacheInfo };
+    }
+
     // Track quality metrics
     try {
       await QualityMonitoringService.trackQuestionQuality(valid, validationResults);
@@ -1027,11 +1055,6 @@ export async function generateQuestions(params: any, retryCount: number = 0): Pr
 
     // Process only valid questions to add images where needed
     const questionsWithImages = await processQuestionsWithImages(valid, params);
-
-    const canWriteCache = typeof (redisClient as any)?.setEx === 'function';
-    if (canWriteCache) {
-      await (redisClient as any).setEx(cacheKey, 60 * 60, JSON.stringify(questionsWithImages));
-    }
 
     return {
       questions: questionsWithImages,
@@ -1054,12 +1077,7 @@ export async function generateQuestions(params: any, retryCount: number = 0): Pr
   } catch (error) {
     logger.warn(`AI service failed: ${error}`);
 
-    // Retry on AI service failure
-    if (retryCount < MAX_RETRIES) {
-      logger.info(`Retrying after AI service failure (attempt ${retryCount + 1}/${MAX_RETRIES})`);
-      return generateQuestions(params, retryCount + 1);
-    }
-
+    // Transport failures have already exhausted provider retries or are permanent.
     // Do NOT return mock questions. Surface explicit error so UI can show a professional message.
     return {
       questions: [],
@@ -1135,8 +1153,11 @@ export async function updateQuestionFeedback(id: string, feedback: any) {
   return { success: true, updated_metrics: {} };
 }
 
-export async function generateMixedQuestions(params: any) {
+const typeOrder = ['multiple-choice', 'true-false', 'fill-in-the-blank', 'short-answer', 'long-answer', 'reasoning-based', 'application-based', 'analytical', 'case-study', 'problem-solving'];
+
+export async function generateMixedQuestions(params: any, preview?: Preview, signal?: AbortSignal) {
   const { questionTypes, ...baseParams } = params;
+  const ordered = [...questionTypes].sort((a, b) => typeOrder.indexOf(a.type) - typeOrder.indexOf(b.type));
   const allQuestions = [];
   const metadata = {
     source: 'ai',
@@ -1145,18 +1166,19 @@ export async function generateMixedQuestions(params: any) {
   };
 
   try {
-    // Generate questions for each type
-    for (const questionType of questionTypes) {
-      const typeParams = {
-        ...baseParams,
-        type: questionType.type,
-        count: questionType.count
+    // Live generation shares one pool across all types. Buffered requests
+    // finish one type before committing quota to the next.
+    const groups = ordered.map(({ type, count }) => createBatchRequests({ ...baseParams, type, count }));
+    const live = preview ? await runBatches(groups.flat(), preview, signal) : undefined;
+    let offset = 0;
+    for (const [index, questionType] of ordered.entries()) {
+      const batches = groups[index];
+      const results = live ? live.slice(offset, offset + batches.length) : await runBatches(batches);
+      offset += batches.length;
+      const result = results.find(batch => batch.metadata.source === 'error') || {
+        questions: results.flatMap(batch => batch.questions),
+        metadata: results[0].metadata,
       };
-
-      logger.info(`[MixedGen] Requested ${questionType.count} ${questionType.type} questions`);
-
-      const result = await generateQuestions(typeParams);
-
       if (result.metadata?.source === 'error') {
         logger.warn(`[MixedGen] Aborting after ${questionType.type} generation failed: ${result.metadata.error}`);
         return {
@@ -1202,17 +1224,11 @@ export async function generateMixedQuestions(params: any) {
       }
     }
 
-    // Sort questions by type for better organization
-    allQuestions.sort((a, b) => {
-      const typeOrder = ['multiple-choice', 'true-false', 'fill-in-the-blank', 'short-answer', 'long-answer', 'reasoning-based', 'application-based', 'analytical', 'case-study', 'problem-solving'];
-      return typeOrder.indexOf(a.questionType) - typeOrder.indexOf(b.questionType);
-    });
-
     // Ensure all questions have 'answer' field for the frontend and consistent 'type'
     const finalizedQuestions = allQuestions.map(q => ({
       ...q,
-      answer: q.answer || q.correct_answer || '',
-      type: q.type || q.questionType
+      answer: q.answer ?? q.correct_answer ?? '',
+      type: q.questionType
     }));
 
     logger.info(`[MixedGen] Final total questions to return: ${finalizedQuestions.length}`);

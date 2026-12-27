@@ -1,15 +1,16 @@
+import { GenerationOptions, readQuestions, unpackProviderError } from './questionStream';
 import axios from 'axios';
 import logger from '../utils/logger';
 
 const OPENAI_API_URL = process.env.OPENAI_API_URL || 'https://api.openai.com/v1/chat/completions';
-const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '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';
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-5.6-luna';
 
 export class OpenAIService {
   static async generateContent(
     prompt: string,
     maxRetries = 3,
-    options: { temperature?: number; maxTokens?: number } = {}
+    options: GenerationOptions = {}
   ): Promise<any> {
     if (!OPENAI_API_KEY) {
       throw new Error('Missing OPENAI_API_KEY');
@@ -21,11 +22,14 @@ export class OpenAIService {
     let useMaxCompletionTokens = true;
 
     while (attempt < maxRetries) {
+      if (options.signal?.aborted) throw new Error('Generation cancelled');
+      if (options.budget) options.budget.remaining--;
       try {
         // gpt-5.6-luna only supports the default temperature (1).
         // top_p and temperature are omitted intentionally.
         const payload: any = {
           model: OPENAI_MODEL,
+          ...(options.preview ? { stream: true } : {}),
           messages: [
             {
               role: 'system',
@@ -46,6 +50,8 @@ export class OpenAIService {
           OPENAI_API_URL,
           payload,
           {
+            ...(options.signal ? { signal: options.signal } : {}),
+            ...(options.preview ? { responseType: 'stream' as const } : {}),
             timeout: 30000,
             headers: {
               'Content-Type': 'application/json',
@@ -54,16 +60,33 @@ export class OpenAIService {
           }
         );
         logger.info('OpenAI API success');
+        if (options.preview && response.data?.pipe) {
+          if (response.headers?.['content-type']?.includes('application/json')) {
+            let body = '';
+            response.data.setEncoding('utf8');
+            for await (const chunk of response.data) body += chunk;
+            return JSON.parse(body);
+          }
+          return await readQuestions(response.data, 'openai', options.preview);
+        }
         return response.data;
       } catch (err: any) {
         lastError = err;
-        const detail = err?.response?.data ? JSON.stringify(err.response.data) : err.message;
+        await unpackProviderError(err);
+        if (options.signal?.aborted) throw err;
+        if (options.budget && options.budget.remaining <= 0) throw err;
+        const detail = String(err?.response?.data ? JSON.stringify(err.response.data) : err.message);
         logger.error(`OpenAI API error (attempt ${attempt + 1}): ${detail}`);
 
-        if (detail.includes('max_completion_tokens') && detail.includes('unsupported')) {
+        if (options.preview && err.response?.status === 400 && /stream.*(unsupported|not supported)|unsupported.*stream/i.test(detail)) {
+          options = { ...options, preview: undefined };
+        } else if (detail.includes('max_completion_tokens') && detail.includes('unsupported')) {
           useMaxCompletionTokens = false;
         } else if (detail.includes('max_tokens') && detail.includes('max_completion_tokens')) {
           useMaxCompletionTokens = !useMaxCompletionTokens;
+        } else {
+          const status = err.response?.status;
+          if (status >= 400 && status < 500 && ![408, 429].includes(status)) throw err;
         }
 
         if (attempt === maxRetries - 1) throw err;

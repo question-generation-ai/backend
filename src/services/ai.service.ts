@@ -1,3 +1,4 @@
+import { GenerationOptions, readQuestions, unpackProviderError } from './questionStream';
 import axios from 'axios';
 import logger from '../utils/logger';
 
@@ -7,7 +8,6 @@ const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 const MAX_OUTPUT_TOKENS = parseInt(process.env.GEMINI_MAX_TOKENS || '8192'); // Increased from 2048
 const DEFAULT_TIMEOUT = parseInt(process.env.GEMINI_TIMEOUT || '120000'); // 2 minutes
 const RATE_LIMIT_RETRY_DELAY = 5000; // 5 seconds base delay for rate limits
-const NON_RETRYABLE_STATUSES = new Set([400, 401, 403, 404]);
 
 function buildPublicEndpoint(model: string): string {
   return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
@@ -77,7 +77,7 @@ export class GeminiAIService {
   static async generateContent(
     prompt: string,
     maxRetries = 3,
-    options: { temperature?: number; maxTokens?: number } = {}
+    options: GenerationOptions = {}
   ): Promise<any> {
     const apiKey = process.env.GEMINI_API_KEY || '';
     if (!apiKey) {
@@ -91,9 +91,11 @@ export class GeminiAIService {
     let lastError: any = null;
 
     while (attempt < maxRetries) {
+      if (options.signal?.aborted) throw new Error('Generation cancelled');
+      if (options.budget) options.budget.remaining--;
       try {
         const response = await axios.post(
-          endpoint,
+          options.preview ? endpoint.replace(':generateContent', ':streamGenerateContent?alt=sse') : endpoint,
           {
             contents: [
               {
@@ -114,6 +116,8 @@ export class GeminiAIService {
             }
           },
           {
+            ...(options.signal ? { signal: options.signal } : {}),
+            ...(options.preview ? { responseType: 'stream' as const } : {}),
             timeout: DEFAULT_TIMEOUT,
             headers: {
               'Content-Type': 'application/json',
@@ -122,7 +126,9 @@ export class GeminiAIService {
           }
         );
 
-        const responseData = response.data;
+        const responseData = options.preview && response.data?.pipe
+          ? await readQuestions(response.data, 'gemini', options.preview)
+          : response.data;
         logger.info(`Gemini API success via ${model}`);
 
         const finishReason = responseData?.candidates?.[0]?.finishReason;
@@ -139,6 +145,9 @@ export class GeminiAIService {
         return responseData;
       } catch (err: any) {
         lastError = err;
+        await unpackProviderError(err);
+        if (options.signal?.aborted) throw err;
+        if (options.budget && options.budget.remaining <= 0) throw err;
         if (err.response) {
           const { status, data } = err.response;
           const dataStr = typeof data === 'string' ? data : JSON.stringify(data);
@@ -148,6 +157,7 @@ export class GeminiAIService {
 
           // Handle rate limiting with proper delay
           if (status === 429) {
+            if (attempt === maxRetries - 1) throw err;
             const delay = extractRetryDelay(data);
             logger.info(`Rate limited. Waiting ${delay}ms before retry...`);
             await new Promise((res) => setTimeout(res, delay));
@@ -161,7 +171,7 @@ export class GeminiAIService {
             );
           }
 
-          if (NON_RETRYABLE_STATUSES.has(status)) {
+          if (status >= 400 && status < 500 && status !== 408) {
             throw err;
           }
         } else {

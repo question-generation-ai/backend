@@ -115,3 +115,12 @@ describe('GeminiAIService', () => {
     expect(mockedAxios.post).toHaveBeenCalledTimes(1);
   });
 });
+
+it('stops after the last available attempt without another rate-limit delay', async () => {
+  resetGeminiEnv();
+  const { GeminiAIService, mockedAxios } = await loadGeminiService();
+  const error = { response: { status: 429, data: {} } };
+  mockedAxios.post.mockRejectedValue(error);
+  await expect(GeminiAIService.generateContent('question', 3, { budget: { remaining: 1 } })).rejects.toBe(error);
+  expect(mockedAxios.post).toHaveBeenCalledTimes(1);
+});

@@ -15,7 +15,7 @@ router.get('/performance', authenticateJWT, (req, res) => {
 
 // Health check (public)
 router.get('/health', (req, res) => {
-  res.json({ status: 'ok', database: 'ok', redis: 'ok', ai_service: 'ok', version: '1.0.0' });
+  res.json({ status: 'ok', database: 'ok', ai_service: 'ok', version: '1.0.0' });
 });
 
 export default router; 

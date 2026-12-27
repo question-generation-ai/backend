@@ -9,12 +9,28 @@ import { QuestionValidatorService } from '../../services/questionValidator.servi
 
 const router = Router();
 
+const printFields = {
+  schoolName: z.string().optional(), examDate: z.string().optional(),
+  session: z.string().optional(), duration: z.string().optional(),
+  maxMarks: z.union([z.number().positive(), z.string()]).optional(),
+  instructions: z.array(z.string()).optional(),
+};
+
+function printOptions(body: any) {
+  const { classLevel, schoolName, examDate, duration, session, maxMarks, instructions } = body;
+  return { classLevel, schoolName, examDate, duration, session, maxMarks, instructions };
+}
+
 const generateSchema = z.object({
+  ...printFields,
+  customTitle: z.string().optional(),
+  includeAnswers: z.boolean().optional(),
+  includeExplanations: z.boolean().optional(),
   subject: z.string(),
   chapter: z.string(),
   difficulty: z.enum(['easy', 'medium', 'hard']),
   type: z.enum(['multiple-choice', 'short-answer', 'true-false', 'long-answer', 'reasoning-based', 'application-based', 'analytical', 'fill-in-the-blank', 'case-study', 'problem-solving']),
-  count: z.number().min(1).max(100),
+  count: z.number().int().min(1).max(100),
   concepts: z.array(z.string()).optional(),
   exclude_patterns: z.array(z.string()).optional(),
   classLevel: z.union([z.string(), z.number().transform(String)]).optional(),
@@ -63,6 +79,9 @@ const feedbackSchema = z.object({
 });
 
 const mixedQuestionSchema = z.object({
+  ...printFields,
+  board: z.enum(['icse', 'cbse', 'state']).optional(),
+  examMode: z.enum(['board', 'jee', 'neet']).optional(),
   subject: z.string(),
   chapter: z.string(),
   difficulty: z.enum(['easy', 'medium', 'hard']),
@@ -78,7 +97,7 @@ const mixedQuestionSchema = z.object({
   provider: z.enum(['gemini', 'openai']).optional(),
   questionTypes: z.array(z.object({
     type: z.enum(['multiple-choice', 'short-answer', 'true-false', 'long-answer', 'reasoning-based', 'application-based', 'analytical', 'fill-in-the-blank', 'case-study', 'problem-solving']),
-    count: z.number().min(1).max(100)
+    count: z.number().int().min(1).max(100)
   })).min(1)
 });
 
@@ -88,7 +107,7 @@ const abGenerateSchema = z.object({
   chapter: z.string(),
   difficulty: z.enum(['easy', 'medium', 'hard']),
   type: z.enum(['multiple-choice', 'short-answer', 'true-false', 'long-answer', 'reasoning-based', 'application-based', 'analytical', 'fill-in-the-blank', 'case-study', 'problem-solving']),
-  count: z.number().min(1).max(100),
+  count: z.number().int().min(1).max(100),
   concepts: z.array(z.string()).optional(),
   exclude_patterns: z.array(z.string()).optional(),
   classLevel: z.union([z.string(), z.number().transform(String)]).optional(),
@@ -116,6 +135,30 @@ router.post('/generate-mixed', validate(mixedQuestionSchema), async (req, res) =
   try {
     const params = req.body;
     const { generateMixedQuestions } = await import('../../services/question.service');
+    if (req.headers.accept === 'application/x-ndjson') {
+      res.set({ 'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no' });
+      res.type('application/x-ndjson').flushHeaders();
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      res.once('close', cancel);
+      const heartbeat = setInterval(() => { if (!res.destroyed) res.write('\n'); }, 10000);
+      try {
+        const seen = new Map<number, string>();
+        const data = await generateMixedQuestions(params, (index, text) => {
+          if (res.destroyed || !text || seen.get(index) === text) return;
+          seen.set(index, text);
+          res.write(JSON.stringify({ type: 'draft', index, title: 'Question ' + (index + 1), text }) + '\n');
+        }, controller.signal);
+        if (res.destroyed) return;
+        res.end(JSON.stringify({ type: data.metadata.source === 'error' ? 'error' : 'result', data }) + '\n');
+      } catch {
+        if (!res.destroyed) res.end('{"type":"error"}\n');
+      } finally {
+        clearInterval(heartbeat);
+        res.off('close', cancel);
+      }
+      return;
+    }
     const result = await generateMixedQuestions(params);
     res.json(result);
   } catch (err: any) {
@@ -266,6 +309,20 @@ router.put('/:id/feedback', validate(feedbackSchema), async (req, res) => {
   }
 });
 
+router.post('/deck-handout', validate(z.object({
+  title: z.string(), subject: z.string().optional(), grade: z.string().optional(),
+  slides: z.array(z.object({
+    title: z.string(), content: z.string().nullish(), slideType: z.string().nullish(),
+    headline: z.string().nullish(), objective: z.string().nullish(),
+    speakerNotes: z.string().nullish(), bloom_level: z.string().nullish(),
+  })).min(1),
+})), async (req,res,next) => {
+  try {
+    const { title, slides, subject, grade } = req.body;
+    res.type('application/pdf').send(await HtmlPdfService.generateDeckPDF(title, slides, subject, grade));
+  } catch (error) { next(error); }
+});
+
 // Create PDF from existing questions (no new generation)
 router.post('/create-pdf', async (req, res) => {
   try {
@@ -277,7 +334,8 @@ router.post('/create-pdf', async (req, res) => {
 
     // Generate PDF from provided questions
     const pdfBuffer = await HtmlPdfService.generateQuestionPDF(questions, {
-      title: `${subject} - ${chapter}`,
+      ...printOptions(req.body),
+      title: req.body.title || 'Chapter Test',
       subject,
       chapter,
       difficulty,
@@ -316,7 +374,8 @@ router.post('/generate-pdf', validate(generateSchema), async (req, res) => {
 
     // Generate PDF
     const pdfBuffer = await HtmlPdfService.generateQuestionPDF(questions, {
-      title: `${subject} - ${chapter}`,
+      ...printOptions(req.body),
+      title: req.body.title || 'Chapter Test',
       subject,
       chapter,
       difficulty,
@@ -354,11 +413,12 @@ router.post('/create-answer-key', async (req, res) => {
 
     // Generate answer key PDF from provided questions
     const pdfBuffer = await HtmlPdfService.generateAnswerKeyPDF(questions, {
-      title: `${subject} - ${chapter} - Answer Key`,
+      ...printOptions(req.body),
+      title: req.body.title || 'Chapter Test',
       subject,
       chapter,
       difficulty,
-      customTitle: customTitle ? `${customTitle} - Answer Key` : undefined
+      customTitle
     });
 
     // Generate filename for download
@@ -392,11 +452,12 @@ router.post('/generate-answer-key', validate(generateSchema), async (req, res) =
     const { subject, chapter, difficulty, customTitle } = req.body;
 
     const pdfBuffer = await HtmlPdfService.generateAnswerKeyPDF(questions, {
-      title: `${subject} - ${chapter} - Answer Key`,
+      ...printOptions(req.body),
+      title: req.body.title || 'Chapter Test',
       subject,
       chapter,
       difficulty,
-      customTitle: customTitle ? `${customTitle} - Answer Key` : undefined
+      customTitle
     });
 
     // Generate filename for download
@@ -417,20 +478,43 @@ router.post('/generate-answer-key', validate(generateSchema), async (req, res) =
   }
 });
 
+// Only pass printable fields to Chromium. Never load a URL supplied by a client.
+const answerValue = z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]).nullish();
+const mixedExportSchema = mixedQuestionSchema.extend({
+  questions: z.array(z.object({
+    question: z.string().min(1),
+    marks: z.number().positive().optional(),
+    type: z.union([mixedQuestionSchema.shape.questionTypes.element.shape.type,z.literal('questions')]),
+    options: z.array(z.string()).nullish(),
+    answer: answerValue,
+    correct_answer: answerValue,
+    explanation: z.string().nullish(),
+    hint: z.string().nullish(),
+    imageUrl: z.string().regex(/^data:image\/(?:svg\+xml|png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/).nullish(),
+  })).min(1).optional(),
+});
+
+async function exportQuestions(params: any) {
+  if (params.questions) return params.questions;
+  // Compatibility for older clients which download directly without a preview.
+  const { generateMixedQuestions } = await import('../../services/question.service');
+  const result = await generateMixedQuestions(params);
+  if (!result.questions.length) throw new Error('No questions available for export');
+  return result.questions;
+}
+
 // Generate PDF with mixed question types
-router.post('/generate-mixed-pdf', validate(mixedQuestionSchema), async (req, res) => {
+router.post('/generate-mixed-pdf', validate(mixedExportSchema), async (req, res) => {
   try {
     const params = req.body;
     const { includeAnswers = false, includeExplanations = false, subject, chapter, difficulty, customTitle } = req.body;
 
-    // Generate mixed questions
-    const { generateMixedQuestions } = await import('../../services/question.service');
-    const result = await generateMixedQuestions(params);
-    const questions = Array.isArray(result.questions) ? result.questions : [result.questions];
+    const questions = await exportQuestions(params);
 
     // Generate PDF
     const pdfBuffer = await HtmlPdfService.generateQuestionPDF(questions, {
-      title: customTitle || `${subject} - ${chapter} - Mixed Questions`,
+      ...printOptions(req.body),
+      title: req.body.title || 'Chapter Test',
       subject,
       chapter,
       difficulty,
@@ -458,24 +542,22 @@ router.post('/generate-mixed-pdf', validate(mixedQuestionSchema), async (req, re
 });
 
 // Generate answer key PDF for mixed questions
-router.post('/generate-mixed-answer-key', validate(mixedQuestionSchema), async (req, res) => {
+router.post('/generate-mixed-answer-key', validate(mixedExportSchema), async (req, res) => {
   try {
     const params = req.body;
 
-    // Generate mixed questions
-    const { generateMixedQuestions } = await import('../../services/question.service');
-    const result = await generateMixedQuestions(params);
-    const questions = Array.isArray(result.questions) ? result.questions : [result.questions];
+    const questions = await exportQuestions(params);
 
     // Generate answer key PDF
     const { subject, chapter, difficulty, customTitle } = req.body;
 
     const pdfBuffer = await HtmlPdfService.generateAnswerKeyPDF(questions, {
-      title: `${subject} - ${chapter} - Mixed Questions Answer Key`,
+      ...printOptions(req.body),
+      title: req.body.title || 'Chapter Test',
       subject,
       chapter,
       difficulty,
-      customTitle: customTitle ? `${customTitle} - Answer Key` : undefined
+      customTitle
     });
 
     // Generate filename for download

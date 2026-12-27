@@ -18,17 +18,6 @@ jest.mock('../src/utils/logger', () => ({
   },
 }));
 
-jest.mock('../src/utils/redisClient', () => ({
-  __esModule: true,
-  connectRedis: jest.fn().mockResolvedValue(undefined),
-  default: {
-    isOpen: false,
-    on: jest.fn(),
-    connect: jest.fn(),
-    quit: jest.fn(),
-  },
-}));
-
 jest.mock('../src/services/ai.service', () => ({
   GeminiAIService: {
     generateContent: jest.fn(),
@@ -448,5 +437,37 @@ describe('generation endpoint integration', () => {
       },
     });
     expect(response.body.questions[0].imageUrl).toMatch(/^data:image\/svg\+xml;base64,/);
+  });
+});
+
+describe('mixed exports', () => {
+  const paper = {
+    subject: 'Physics', chapter: 'Motion', difficulty: 'medium',
+    questionTypes: [{ type: 'short-answer', count: 1 }],
+    questions: [{ type: 'short-answer', question: 'Name the unit of force.', answer: 'Newton',
+      imageUrl: 'data:image/svg+xml;base64,PHN2Zy8+' }],
+  };
+  it('sends the same preview to both renderers without a provider call', async () => {
+    const { HtmlPdfService } = await import('../src/services/htmlPdf.service');
+    const ai = jest.requireMock('../src/services/ai.service').GeminiAIService.generateContent;
+    ai.mockClear();
+    const pdf = jest.spyOn(HtmlPdfService, 'generateQuestionPDF').mockResolvedValue(Buffer.from('paper'));
+    const key = jest.spyOn(HtmlPdfService, 'generateAnswerKeyPDF').mockResolvedValue(Buffer.from('answers'));
+    try {
+      for (const suffix of ['pdf', 'answer-key']) {
+        await request(app).post('/api/v1/questions/generate-mixed-' + suffix).send(paper).expect(200);
+      }
+      expect(pdf.mock.calls[0][0]).toEqual(paper.questions);
+      expect(key.mock.calls[0][0]).toEqual(paper.questions);
+      expect(ai).not.toHaveBeenCalled();
+    } finally {
+      pdf.mockRestore();
+      key.mockRestore();
+    }
+  });
+  it('rejects remote images in submitted exports', async () => {
+    await request(app).post('/api/v1/questions/generate-mixed-pdf').send({
+      ...paper, questions: [{ ...paper.questions[0], imageUrl: 'https://example.com/image' }],
+    }).expect(400);
   });
 });

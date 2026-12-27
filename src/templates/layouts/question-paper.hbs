@@ -270,7 +270,7 @@
 
             {{#if ../../includeAnswers}}
             <div class="answer-box">
-                <span class="answer-label">Answer:</span> {{this.correct_answer}}{{this.answer}}
+                <span class="answer-label">Answer:</span> {{#if this.answer}}{{this.answer}}{{else}}{{this.correct_answer}}{{/if}}
             </div>
             {{/if}}
 

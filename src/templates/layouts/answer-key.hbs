@@ -216,7 +216,7 @@
 
         <div class="answer-box">
             <span class="answer-label">✓ Correct Answer:</span>
-            <span class="answer-text">{{this.correct_answer}}{{this.answer}}</span>
+            <span class="answer-text">{{#if this.answer}}{{this.answer}}{{else}}{{this.correct_answer}}{{/if}}</span>
         </div>
 
         {{#if this.explanation}}

@@ -4,7 +4,6 @@ import helmet from 'helmet';
 import morgan from 'morgan';
 import config from './config';
 import logger from './utils/logger';
-import { connectRedis } from './utils/redisClient';
 import v1Routes from './routes/v1';
 import imageGenerationRoutes from './routes/imageGeneration.routes';
 import { apiRateLimiter } from './middleware/rateLimiter';
@@ -28,15 +27,6 @@ app.use(cors({
 }));
 app.use(helmet());
 app.use(morgan('dev'));
-
-// Connect to Redis if available
-(async () => {
-  try {
-    await connectRedis();
-  } catch (error) {
-    console.warn('Redis connection failed, continuing without cache');
-  }
-})();
 
 // Root and health check endpoints
 app.get('/', (req, res) => {
