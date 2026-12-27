@@ -55,6 +55,24 @@ async function validateAndFilterQuestions(
   for (const question of questions) {
     try {
       const validation = await QuestionValidatorService.validate(question, params.type);
+      const refersToFigure = /\b(?:diagram|figure|graph|circuit) (?:shown|below|above)|\b(?:given|following|adjacent) (?:diagram|figure|graph)\b/i.test(question.question)
+      try {
+        if(question.visualError || (!question.needs_image && refersToFigure)) throw Error('Missing or invalid diagram')
+        if(question.needs_image){
+          if(params.enableVisuals===false) throw Error('Visuals disabled')
+          if (question.image_spec?.type === 'circuit') {
+            const elements = question.image_spec.elements
+            const parallel = /\bparallel\b/i.test(question.question)
+            const series = /\bseries\b/i.test(question.question)
+            if ((parallel && series) || (parallel && !elements.includes('parallel_branch')) ||
+              (series && elements.includes('parallel_branch'))) throw Error('Circuit topology does not match the question')
+          }
+          ImageSpecRouter.render(question.image_spec)
+        }
+      } catch(err) {
+        validation.isValid=false
+        validation.issues.push({severity:'critical',category:'Diagram',message:String(err),suggestion:'Supply a complete supported diagram or rewrite as a self-contained text question.'})
+      }
       validationResults.push(validation);
       if (validation.isValid) {
         question.validation = {
@@ -117,8 +135,8 @@ function getGenerationOptions(params: any) {
   const heavy = ['case-study', 'problem-solving', 'long-answer', 'reasoning-based', 'application-based'].includes(type);
 
   return {
-    // gpt-5.6-luna only supports default temperature (1) â€” omitted intentionally.
-    maxTokens: heavy ? Math.min(1800, 700 + count * 350) : Math.min(2200, 500 + count * 220),
+    // Allow for nested component lists and coordinates in streamed batches.
+    maxTokens: Math.min(6000, 850 + count * ((heavy ? 520 : 350) + (params.enableVisuals===false ? 0 : 180))),
   };
 }
 
@@ -287,6 +305,12 @@ export async function processQuestionsWithImages(questions: any[], params: any):
 
   for (const question of questions) {
     const processedQuestion = normalizeQuestionVisualContract({ ...question });
+    // Only trust visuals rendered by this service, including on a retry.
+    for (const field of ['imageUrl','imageMetadata','visual','visualContent','svg']) delete processedQuestion[field];
+    if(params.enableVisuals===false){
+      processedQuestion.needs_image=false;
+      processedQuestion.image_spec=null;
+    }
 
     if (params.enableVisuals !== false && processedQuestion.needs_image && processedQuestion.image_spec) {
       try {
@@ -309,11 +333,11 @@ export async function processQuestionsWithImages(questions: any[], params: any):
           vector: true,
         };
         processedQuestion.visual = {
-          title: 'Question Visual',
+          title: normalizedSpec.type.replace(/_/g, ' '),
           alt: processedQuestion.question || 'Question visual',
           kind: 'vector-diagram',
           imageUrl,
-          caption: normalizedSpec.labels.join(', ') || normalizedSpec.elements.join(', ')
+          caption: normalizedSpec.type.replace(/_/g, ' ')
         };
         processedQuestion.visualContent = {
           imageUrl,
@@ -322,6 +346,7 @@ export async function processQuestionsWithImages(questions: any[], params: any):
           generationType: 'deterministic-svg'
         };
       } catch (error: any) {
+        processedQuestion.visualError = "Diagram unavailable. Regenerate this item.";
         logger.warn(`SVG render failed for type ${processedQuestion.image_spec.type}: ${error.message}`);
       }
     }
@@ -1000,7 +1025,7 @@ export async function generateQuestions(params: any, retryCount = 0, preview?: P
     }
 
     // If high failure rate (>50%) and we have retries left, regenerate the failed portion
-    if (invalid.length > questions.length * 0.5 && retryCount < MAX_RETRIES && budget.remaining > 0) {
+    if ((invalid.length > questions.length * 0.5 || invalid.some(item=>item.validation.issues.some((issue:{category:string})=>issue.category==="Diagram"))) && retryCount < MAX_RETRIES && budget.remaining > 0) {
       const issues = extractValidationIssues(invalid);
       logger.warn(`High validation failure rate: ${invalid.length}/${questions.length}. Retrying with corrections.`);
 

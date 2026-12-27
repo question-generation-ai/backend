@@ -195,6 +195,7 @@ export class DiagnosticsService {
       const result = await ImageGenerationService.generateQuestionImage({
         questionContent: 'Test image generation for diagnostics',
         subject: 'mathematics',
+        image_spec:{type:'geometry',elements:['triangle'],labels:['A','B','C']},
         complexity: 'simple',
         preferredType: 'auto'
       });

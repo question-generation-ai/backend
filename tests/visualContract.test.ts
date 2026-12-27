@@ -184,13 +184,13 @@ describe('ImageSpecRouter', () => {
   const validSpecs: ImageSpec[] = [
     { type: 'force_diagram', elements: ['block', 'surface', 'weight'], labels: ['W'] },
     { type: 'circuit', elements: ['battery', 'resistor', 'wire_loop'], labels: ['12V'] },
-    { type: 'coordinate_graph', elements: ['x_axis', 'y_axis', 'line'], labels: ['y=mx+b'] },
+    { type: 'coordinate_graph', elements: ['x_axis', 'y_axis', 'line'], labels: [], data:{coefficients:[1,2]} },
     { type: 'geometry', elements: ['triangle', 'angle_marker'], labels: ['A', 'B', 'C'] },
     { type: 'wave', elements: ['baseline', 'transverse_wave', 'amplitude_marker'], labels: ['A'] },
     { type: 'molecular', elements: ['central_atom', 'bond_single', 'terminal_atom'], labels: ['H', 'O'] },
     { type: 'cell_diagram', elements: ['cell_wall', 'nucleus', 'chloroplast'], labels: ['Nucleus'] },
     { type: 'ray_optics', elements: ['convex_lens', 'incident_ray', 'object_arrow'], labels: ['F'] },
-    { type: 'generic', elements: ['generic_object'], labels: ['Placeholder'] },
+
   ];
 
   it('renders a deterministic SVG data URL for each supported type', () => {
@@ -208,9 +208,9 @@ describe('ImageSpecRouter', () => {
     });
     const svg = decodeSvg(image);
 
-    expect(svg).toContain('x2="240" y2="320"');
-    expect(svg).not.toContain('x2="240" y2="130"');
-    expect(svg).not.toContain('x2="150" y2="220"');
+    expect(svg).toContain('M320 187L320 304');
+    expect(svg).not.toContain('M320 187L320 70');
+    expect(svg).not.toContain('M320 187L203 187');
   });
 
   it('varies the circuit renderer with the spec instead of a generic template', () => {
@@ -233,28 +233,25 @@ describe('ImageSpecRouter', () => {
     const lineGraph = decodeSvg(ImageSpecRouter.render({
       type: 'coordinate_graph',
       elements: ['x_axis', 'y_axis', 'line', 'point'],
-      labels: ['P'],
+      labels: ['P'], data:{coefficients:[2,0],points:[[1,2]]},
     }));
     const parabolaGraph = decodeSvg(ImageSpecRouter.render({
       type: 'coordinate_graph',
-      elements: ['x_axis', 'y_axis', 'parabola', 'slope_triangle'],
-      labels: ['y=x^2'],
+      elements: ['x_axis', 'y_axis', 'parabola'],
+      labels: [],data:{coefficients:[1,0,0]},
     }));
 
     expect(lineGraph).not.toEqual(parabolaGraph);
-    expect(parabolaGraph).toContain('Q250 70 370 280');
+    expect(parabolaGraph).toContain('Q320 945 470 -555');
   });
 
-  it('falls back to the neutral generic renderer when a typed spec is incomplete', () => {
-    const image = ImageSpecRouter.render({
+  it('rejects incomplete specs rather than printing a placeholder', () => {
+    expect(()=>ImageSpecRouter.render({
       type: 'circuit',
       elements: ['battery'],
       labels: ['12V'],
-    });
-    const svg = decodeSvg(image);
-
-    expect(svg).toContain('Question Figure');
-    expect(svg).toContain('battery');
+    })).toThrow('Incomplete');
+    expect(()=>ImageSpecRouter.render({type:'generic',elements:['generic_object'],labels:[]})).toThrow();
   });
 });
 
@@ -471,3 +468,55 @@ describe('mixed exports', () => {
     }).expect(400);
   });
 });
+
+describe('SVG studio and figure accuracy',()=>{
+ const graph={type:'coordinate_graph',elements:['grid','line'],labels:[],data:{coefficients:[2,1]}}
+ beforeEach(()=>GeminiAIService.generateContent.mockReset())
+ it('renders bounded data without calling a provider and puts the line through the right endpoints',async()=>{
+  const res=await request(app).post('/api/images/generate').send({image_spec:graph})
+  expect(res.status).toBe(200)
+  expect(res.body.data.generationType).toBe('deterministic-svg')
+  expect(decodeSvg(res.body.data.imageUrl)).toContain('M170 465 L 470 -135')
+  expect(GeminiAIService.generateContent).not.toHaveBeenCalled()
+ })
+ it('uses the text model only to get the specification',async()=>{
+  GeminiAIService.generateContent.mockResolvedValueOnce({candidates:[{content:{parts:[{text:JSON.stringify(graph)}]}}]})
+  const res=await request(app).post('/api/images/generate').send({questionContent:'Plot y=2x+1',subject:'Maths',preferredType:'ai'})
+  expect(res.body.data.metadata.spec).toEqual(graph)
+  expect(res.body.data.imageUrl).toMatch(/^data:image\/svg\+xml;base64,/)
+ })
+ it('refuses arbitrary expressions, unbounded data, and missing curve values',async()=>{
+ for(const data of [{coefficients:[1e8,5]}, {fn:'x*x'},{}]){
+  const r=await request(app).post('/api/images/generate').send({image_spec:{...graph,data}})
+  expect(r.status).toBe(422)
+ }
+ expect(GeminiAIService.generateContent).not.toHaveBeenCalled()
+ })
+ it('escapes label markup without injecting active SVG nodes',()=>{
+  const svg=decodeSvg(ImageSpecRouter.render({type:'geometry',elements:['triangle'],labels:['<script>','A&B']}))
+  expect(svg).toContain('&lt;script&gt;')
+  expect(svg).toContain('A&amp;B')
+  expect(svg).not.toContain('<script>')
+ })
+ it('keeps all three parallel load values even if the model collapses repeated tokens',()=>{
+  const svg=decodeSvg(ImageSpecRouter.render({type:'circuit',elements:['battery','parallel_branch','resistor'],labels:['12V','2Ω','3Ω','6Ω']}))
+  for(const value of ['12V','2Ω','3Ω','6Ω'])expect(svg).toContain('>'+value+'</text>')
+  expect(svg.match(/l6 -11/g)).toHaveLength(3)
+  expect(svg).not.toContain('H540V80')
+ })
+ it('retries a circuit question with unsupported mixed topology before publishing',async()=>{
+ const q={type:'multiple-choice',question:'Two resistors in parallel are connected in series with a third. Find the current.',options:['1','2','3','4'],correct_answer:'1',difficulty_score:3,needs_image:true,image_spec:{type:'circuit',elements:['battery','parallel_branch','resistor'],labels:['6 V','6 Ω','6 Ω']}}
+ for(const question of [q,{...q,question:'Find the current in one branch of the parallel circuit shown.'}]){
+ GeminiAIService.generateContent.mockResolvedValueOnce({candidates:[{content:{parts:[{text:JSON.stringify({questions:[question]})}]}}]})
+ }
+ const res=await request(app).post('/api/v1/questions/generate-visual').send({subject:'Physics',chapter:'Electricity',difficulty:'medium',type:'multiple-choice',count:1})
+ expect(GeminiAIService.generateContent).toHaveBeenCalledTimes(2)
+ expect(res.body.questions[0].question).toContain('one branch')
+ })
+ it('never uses a provider supplied URL or SVG when figures are disabled',async()=>{
+ const [q]=await processQuestionsWithImages([{question:'No diagram',imageUrl:'https://example.org',visual:{svg:'<svg/>'},needs_image:true,image_spec:graph}],{enableVisuals:false})
+ expect(q.needs_image).toBe(false)
+ expect(q.imageUrl).toBeUndefined()
+ expect(q.visual).toBeUndefined()
+ })
+})

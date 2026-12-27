@@ -14,6 +14,7 @@ interface QuestionParams {
   board?: Board;
   examMode?: ExamMode;
   compactMode?: boolean;
+  enableVisuals?: boolean;
 }
 
 export class EnhancedPromptsService {
@@ -21,7 +22,9 @@ export class EnhancedPromptsService {
     const difficultyProfile = PromptPolicyService.getDifficultyProfile(params.difficulty);
     const qualityChecks = this.getQualityChecklist(params.type);
     const compactMode = Boolean(params.compactMode);
-    const visualSchema = this.getVisualSchema();
+    const visualSchema = params.enableVisuals===false
+ ? 'Text-only questions. No references to figures. Set needs_image false and image_spec null.'
+ : this.getVisualSchema();
 
     // Source of truth for model output shape. Update provider expectations and parser
     // compatibility together if this contract changes.
@@ -89,7 +92,7 @@ REFERENCE OBJECT SHAPE:
     return prompt;
   }
 
-  private static getVisualSchema(): string {
+  static getVisualSchema(): string {
     const imageTypes = IMAGE_SPEC_TYPES.map((type) => `"${type}"`).join(' | ');
 
     return `"needs_image": boolean
@@ -99,12 +102,24 @@ REFERENCE OBJECT SHAPE:
 "image_spec": null | {
   "type": ${imageTypes},
   "elements": string[],
-  "labels": string[]
+  "labels": string[],
+  "data": optional object using the rules below
 }
 
 If needs_image is false, image_spec must be null.
 If needs_image is true, image_spec must be specific and use only allowed tokens.
-Never use free-form prose inside image_spec.elements.
+Never use free-form prose inside image_spec.elements. Never return images, SVG, URLs or markup.
+Only use supported drawings. For anything else write a self-contained text question. Never use generic.
+Use short plain labels (no TeX, no answers). Describe only givens and check the actual drawing against the answer.
+- coordinate_graph: one line with data.coefficients [m,b] or parabola [a,b,c] in descending powers or circle with data.center [x,y] and data.radius. Optional data.points [[x,y],...] and labels in point order. Integer ticks, square plot from at least -5 to 5. No slope_triangle except for line.
+- geometry: labels are vertices in order from bottom left, then bottom right. For right_triangle or rectangle data.legs [base,height] with both given lengths printed in the same unit. Never supply a hidden length. For regular polygon data.sides 3 to 10. Triangle altitude and angle_marker are schematic. Circle labels O,A,B,T for center,chord endpoints,tangent contact.
+- circuit: source then 1 to 3 loads (repeat resistor, capacitor or bulb tokens for multiple loads), series or parallel, no mixed networks. Never combine series and parallel wiring in one question. For three parallel resistors use ["battery","parallel_branch","resistor","resistor","resistor"] with four labels. Vary values per question. Labels are source voltage then load values in order. A switch is open unless data.closed true. Voltmeter across first load, ammeter in series.
+- force_diagram: labels in force token order, data.incline 0 to 45 and data.angle 0 to 90 degrees above horizontal. Arrows schematic.
+- wave: labels for requested amplitude then wavelength markers. Qualitative only.
+- molecular: unbranched chain of 2 to 6 atom/group labels, data.bonds one order (1,2,3) per adjacent pair. Or ring_hexagon with optional alternating bond_double.
+- cell_diagram: short labels in element order. For identification use letters instead of names.
+- ray_optics: one thin lens or spherical mirror, object at 2.5 focal lengths. Use incident_ray and refracted_ray (lens) or reflected_ray (mirror). Qualitative only.
+Example: {"type":"coordinate_graph","elements":["x_axis","y_axis","grid","line"],"labels":[],"data":{"coefficients":[2,1]}}
 
 Allowed elements by type:
 ${buildImageSpecVocabulary()}

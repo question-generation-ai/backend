@@ -1,3 +1,27 @@
+import { z } from 'zod';
+
+const number = z.number().finite().min(-1000).max(1000);
+const pair = z.tuple([number, number]);
+const positive = number.min(0.001);
+const diagramData = z
+  .object({
+    coefficients: z.array(number).min(2).max(3).optional(),
+    points: z.array(pair).min(1).max(8).optional(),
+    center: pair.optional(),
+    radius: positive.optional(),
+    legs: z.tuple([positive, positive]).optional(),
+    sides: z.number().int().min(3).max(10).optional(),
+    incline: z.number().min(0).max(45).optional(),
+    angle: z.number().min(0).max(90).optional(),
+    closed: z.boolean().optional(),
+    bonds: z
+      .array(z.union([z.literal(1), z.literal(2), z.literal(3)]))
+      .min(1)
+      .max(5)
+      .optional(),
+  })
+  .strict();
+
 export const IMAGE_SPEC_TYPES = [
   'force_diagram',
   'circuit',
@@ -10,12 +34,13 @@ export const IMAGE_SPEC_TYPES = [
   'generic',
 ] as const;
 
-export type ImageSpecType = typeof IMAGE_SPEC_TYPES[number];
+export type ImageSpecType = (typeof IMAGE_SPEC_TYPES)[number];
 
 export interface ImageSpec {
   type: ImageSpecType;
   elements: string[];
   labels: string[];
+  data?: z.infer<typeof diagramData>;
 }
 
 export const ALLOWED_IMAGE_SPEC_ELEMENTS: Record<ImageSpecType, readonly string[]> = {
@@ -152,13 +177,21 @@ export function normalizeImageSpec(spec: unknown): ImageSpec | null {
     return null;
   }
 
+  if (
+    rawElements.length > 16 ||
+    labels.length > 10 ||
+    labels.some((l) => l.length > 36 || /[\x00-\x1f]/.test(l))
+  )
+    return null;
+  const parsed = diagramData.optional().safeParse(candidate.data);
+  if (!parsed.success) return null;
   const elements = rawElements;
 
   if (elements.length === 0) {
     return null;
   }
 
-  return { type, elements, labels };
+  return { type, elements, labels, ...(parsed.data ? { data: parsed.data } : {}) };
 }
 
 export function normalizeVisualContract(question: Record<string, unknown>) {
@@ -167,6 +200,7 @@ export function normalizeVisualContract(question: Record<string, unknown>) {
 
   return {
     ...question,
+    ...(question.needs_image === true && !imageSpec ? { visualError: 'Invalid diagram specification' } : {}),
     needs_image: needsImage,
     image_spec: needsImage ? imageSpec : null,
   };

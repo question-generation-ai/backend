@@ -7,7 +7,7 @@ const router = Router();
  * @swagger
  * /api/images/generate:
  *   post:
- *     summary: Generate image for question
+ *     summary: Render a structured SVG or interpret a question with Gemini text
  *     tags: [Image Generation]
  *     requestBody:
  *       required: true
@@ -15,10 +15,10 @@ const router = Router();
  *         application/json:
  *           schema:
  *             type: object
- *             required:
- *               - questionContent
- *               - subject
  *             properties:
+ *               image_spec:
+ *                 type: object
+ *                 description: Structured diagram. Omit to use questionContent and subject instead.
  *               questionContent:
  *                 type: string
  *                 description: The question content requiring an image
@@ -178,6 +178,7 @@ router.get('/health', async (req, res) => {
       const testResult = await ImageGenerationService.generateQuestionImage({
         questionContent: 'Test question for health check',
         subject: 'mathematics',
+        image_spec:{type:'geometry',elements:['triangle'],labels:['A','B','C']},
         complexity: 'simple'
       });
 
@@ -213,7 +214,8 @@ router.get('/health', async (req, res) => {
 router.get('/test', async (req, res) => {
   try {
     const testRequest = {
-      questionContent: 'Draw a diagram of the human heart showing the four chambers',
+      questionContent: 'Draw a cell',
+      image_spec:{type:'cell_diagram',elements:['cell_membrane','nucleus'],labels:['A','B']},
       subject: 'biology',
       complexity: 'medium' as const,
       preferredType: 'auto' as const

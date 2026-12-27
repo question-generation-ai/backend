@@ -11,6 +11,7 @@ export interface TemplateParameters {
 }
 
 export interface ImageGenerationRequest {
+  image_spec?: unknown;
   questionContent: string;
   subject: string;
   complexity: 'simple' | 'medium' | 'complex';

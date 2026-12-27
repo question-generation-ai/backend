@@ -9,7 +9,7 @@ export class ImageGenerationController {
     try {
       const { questionContent, subject, complexity, preferredType } = req.body;
 
-      if (!questionContent || !subject) {
+      if (req.body.image_spec===undefined && (!questionContent || !subject)) {
         return res.status(400).json({
           error: 'Question content and subject are required'
         });
@@ -17,7 +17,8 @@ export class ImageGenerationController {
 
       const request = {
         questionContent,
-        subject: subject.toLowerCase(),
+        subject: String(subject||'').toLowerCase(),
+        image_spec:req.body.image_spec,
         complexity: complexity || 'medium',
         preferredType
       };
@@ -30,6 +31,7 @@ export class ImageGenerationController {
       });
 
     } catch (error: any) {
+      if(error instanceof RangeError) return res.status(422).json({error:error.message})
       logger.error(`Image generation controller error: ${error.message}`);
       res.status(500).json({
         error: 'Image generation failed',
@@ -43,9 +45,9 @@ export class ImageGenerationController {
     try {
       const { requests } = req.body;
 
-      if (!Array.isArray(requests) || requests.length === 0) {
+      if (!Array.isArray(requests) || requests.length === 0 || requests.length>20) {
         return res.status(400).json({
-          error: 'Requests array is required'
+          error: 'Choose 1 to 20 diagrams'
         });
       }
 

@@ -30,6 +30,7 @@ function normalizeModelName(model: string): string {
   if (!model) return DEFAULT_GEMINI_MODEL;
   const m = extractModelName(model).toLowerCase();
 
+  if (m === 'gemini-3.1-flash-lite') return m;
   if (m.includes('gemini-2.5-pro')) return 'gemini-2.5-pro';
   if (m.includes('gemini-2.5-flash')) return 'gemini-2.5-flash';
 
