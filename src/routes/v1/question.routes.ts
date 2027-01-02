@@ -22,6 +22,8 @@ function printOptions(body: any) {
 }
 
 const generateSchema = z.object({
+  board: z.enum(['icse','cbse','state']).optional(),
+  syllabus: z.array(z.string().max(300)).max(300).optional(),
   ...printFields,
   customTitle: z.string().optional(),
   includeAnswers: z.boolean().optional(),
@@ -79,6 +81,7 @@ const feedbackSchema = z.object({
 });
 
 const mixedQuestionSchema = z.object({
+  syllabus: z.array(z.string().max(300)).max(300).optional(),
   ...printFields,
   board: z.enum(['icse', 'cbse', 'state']).optional(),
   examMode: z.enum(['board', 'jee', 'neet']).optional(),

@@ -1152,6 +1152,7 @@ export function getCurriculumStandard(
     board: Board = 'icse',
     examMode?: ExamMode
 ): CurriculumStandard | null {
+    if (board !== 'icse') return null;
     const subjectKey = subject.toLowerCase();
     const classKey = classLevel?.toLowerCase() || '';
 

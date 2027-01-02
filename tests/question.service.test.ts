@@ -1,3 +1,8 @@
+// Provider fixtures contain generation responses only. Blind review has a dedicated suite.
+jest.mock('../src/services/academicValidation',()=>({
+  ...jest.requireActual('../src/services/academicValidation'),
+  moderate:jest.fn(async()=>[]),
+}))
 jest.mock('../src/utils/logger', () => ({
   __esModule: true,
   default: {

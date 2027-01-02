@@ -340,7 +340,7 @@ CONTEXT POLICY:
     prompt = this.addIndianContext(prompt, params.subject);
 
     const curriculumStandard = getCurriculumStandard(
-      params.classLevel || 'class 11',
+      String(params.classLevel || ''),
       params.subject,
       params.board || 'icse',
       params.examMode

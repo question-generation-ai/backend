@@ -1,3 +1,4 @@
+import {assess,moderate,syllabus} from './academicValidation';
 import { PrismaClient } from '@prisma/client';
 import { GeminiAIService } from './ai.service';
 import crypto from 'crypto';
@@ -42,7 +43,7 @@ interface ParseDiagnostics {
 // Validate and filter questions using the validator service
 async function validateAndFilterQuestions(
   questions: any[],
-  params: any
+  params: any, signal?:AbortSignal
 ): Promise<{
   valid: any[];
   invalid: any[];
@@ -52,9 +53,24 @@ async function validateAndFilterQuestions(
   const invalid: any[] = [];
   const validationResults: ValidationResult[] = [];
 
-  for (const question of questions) {
+  // Reject malformed options and inconsistent SVG parameters before spending review quota.
+  const candidates = questions.filter(q => !q.visualError &&
+    (!q.needs_image || !!q.image_spec) &&
+    !assess(q, params, 3).failed.length)
+  const verdicts = await moderate(candidates,params,signal)
+  const reviews = questions.map(q => verdicts[candidates.indexOf(q)])
+  const seen=new Set<string>(params._accepted||[]);
+  for (const [index,question] of questions.entries()) {
     try {
-      const validation = await QuestionValidatorService.validate(question, params.type);
+      const base=await QuestionValidatorService.validate(question,params.type);
+      const validation={...base,issues:[...base.issues]};
+      const academic=assess(question,params,base.metrics.difficulty,reviews[index]);
+      const stem=question.question.trim().replace(/\s+/g,' ').toLowerCase()
+      if(seen.has(stem))academic.failed.push('Duplicate question. Use a different problem.')
+      for(const message of academic.failed){
+        validation.isValid=false
+        validation.issues.push({severity:'critical',category:'Academic',message,suggestion:'Correct the issue and use a distinct question.'})
+      }
       const refersToFigure = /\b(?:diagram|figure|graph|circuit) (?:shown|below|above)|\b(?:given|following|adjacent) (?:diagram|figure|graph)\b/i.test(question.question)
       try {
         if(question.visualError || (!question.needs_image && refersToFigure)) throw Error('Missing or invalid diagram')
@@ -75,7 +91,15 @@ async function validateAndFilterQuestions(
       }
       validationResults.push(validation);
       if (validation.isValid) {
+        seen.add(stem)
+        const reasons=[...new Set([...academic.warnings,...validation.issues.filter(i=>i.severity==='warning').map(i=>i.message)])]
+        // Keep the displayed answer and the printed answer key identical.
+        if (question.correct_answer != null) question.answer = question.correct_answer
         question.validation = {
+          confidence:!academic.reviewed||reviews[index]?.uncertain?'low':reasons.length?'review':'higher',
+          reasons,estimatedLevel:academic.level,estimatedDifficulty:academic.band,
+          requestedDifficulty:params.difficulty,reviewed:academic.reviewed,
+          regenerated:!!params._previousIssues,
           score: validation.score,
           metrics: validation.metrics
         };
@@ -947,6 +971,9 @@ export async function generateQuestions(params: any, retryCount = 0, preview?: P
     // Select provider
     const provider = (params.provider || '').toLowerCase();
     let prompt = buildPrompt(params);
+    if(params.syllabus?.length)prompt+='\nSelected syllabus for '+params.board+' class '+params.classLevel+': '+JSON.stringify(syllabus(params));
+    if(params._accepted?.length)prompt+='\nAvoid repeating these accepted stems: '+JSON.stringify(params._accepted);
+    prompt+='\nFor MCQs provide exactly four distinct options with one defensible correct answer. Use the complete option text as the key. Every numeric value, label and unit in the stem must agree with the diagram.';
     const generationOptions = { ...getGenerationOptions(params), preview, budget, signal };
     const batch = params._batchMeta;
     if (batch?.total > 1) {
@@ -1020,58 +1047,31 @@ export async function generateQuestions(params: any, retryCount = 0, preview?: P
     }
 
     // Validate questions
-    const { valid, invalid, validationResults } = await validateAndFilterQuestions(questions, params);
+    const { valid, invalid, validationResults } = await validateAndFilterQuestions(questions, params,signal);
 
     logger.info(`Validation: ${valid.length} valid, ${invalid.length} invalid questions`);
 
-    // If all questions failed validation and we have retries left, regenerate
-    if (valid.length === 0 && invalid.length > 0 && retryCount < MAX_RETRIES && budget.remaining > 0) {
-      const issues = extractValidationIssues(invalid);
-      logger.info(`All questions failed validation. Retrying with corrections (attempt ${retryCount + 1}/${MAX_RETRIES})`);
-
-      return generateQuestions({
-        ...params,
-        _previousIssues: issues
-      }, retryCount + 1, preview, budget, signal);
+    const required=params.enableVisuals!==false&&params.visualStyle==='vector'
+    const missing=Math.max(0,params.count-valid.length)
+    if(missing&&retryCount<MAX_RETRIES&&budget.remaining>0){
+      const issues=extractValidationIssues(invalid)
+      if(!invalid.length)issues.unshift('Some items were missing or malformed. Supply exactly the requested count.')
+      const needFigure=required&&!valid.some(q=>q.needs_image)
+      const replacement=await generateQuestions({
+        ...params,count:missing,
+        visualStyle:required&&!needFigure?'auto':params.visualStyle,
+        _accepted:[...(params._accepted||[]),...valid.map(q=>q.question.trim().replace(/\s+/g,' ').toLowerCase())],
+        _previousIssues:issues
+      },retryCount+1,valid.length?undefined:preview,budget,signal)
+      if(!valid.length)return replacement
+      valid.push(...replacement.questions.slice(0,missing))
+      retryCount=replacement.metadata.validation?.retries??retryCount+1
     }
-
-    // If high failure rate (>50%) and we have retries left, regenerate the failed portion
-    if ((invalid.length > questions.length * 0.5 || invalid.some(item=>item.validation.issues.some((issue:{category:string})=>issue.category==="Diagram"))) && retryCount < MAX_RETRIES && budget.remaining > 0) {
-      const issues = extractValidationIssues(invalid);
-      logger.warn(`High validation failure rate: ${invalid.length}/${questions.length}. Retrying with corrections.`);
-
-      // Try to regenerate just the missing count
-      const missingCount = params.count - valid.length;
-      if (missingCount > 0) {
-        const supplementResult = await generateQuestions({
-          ...params,
-          count: missingCount,
-          _previousIssues: issues
-        }, retryCount + 1, undefined, budget, signal);
-
-        // Combine valid questions with supplemental ones
-        if (supplementResult.questions && supplementResult.questions.length > 0) {
-          const combinedQuestions = [...valid, ...supplementResult.questions];
-          const questionsWithImages = await processQuestionsWithImages(combinedQuestions, params);
-
-          return {
-            questions: questionsWithImages,
-            metadata: {
-              source: 'ai',
-              provider: usedProvider,
-              validation: {
-                total: combinedQuestions.length,
-                valid: combinedQuestions.length,
-                invalid: 0,
-                retries: retryCount + 1
-              }
-            },
-            cache_info: cacheInfo
-          };
-        }
-      }
+    valid.splice(params.count)
+    if (valid.length && valid.length < params.count) {
+      valid[0].validation.reasons.push('Incomplete batch. Check the question count and total marks before printing.')
+      if(valid[0].validation.confidence==='higher')valid[0].validation.confidence='review'
     }
-
     if (invalid.length > 0) {
       invalid.slice(0, 3).forEach((item: any, idx: number) => {
         logger.warn(`Invalid Q${idx + 1}: ${QuestionValidatorService.getSummary(item.validation)}`);
@@ -1079,7 +1079,7 @@ export async function generateQuestions(params: any, retryCount = 0, preview?: P
     }
 
     if (!valid.length || (params.enableVisuals !== false && params.visualStyle === 'vector' && !valid.some(q => q.needs_image))) {
-      return { questions: [], metadata: { source: 'error', error: 'No questions passed validation' }, cache_info: cacheInfo };
+      return { questions: [], metadata: { source: 'error', error: 'No questions passed validation. '+extractValidationIssues(invalid)[0] }, cache_info: cacheInfo };
     }
 
     // Track quality metrics
@@ -1098,7 +1098,9 @@ export async function generateQuestions(params: any, retryCount = 0, preview?: P
         source: 'ai',
         provider: usedProvider,
         validation: {
-          total: questions.length,
+          total: params.count,
+          missing: params.count-valid.length,
+          regenerated: valid.filter(q=>q.validation?.regenerated).length,
           valid: valid.length,
           invalid: invalid.length,
           averageScore: validationResults.length > 0 ? validationResults.reduce((sum, v) => sum + v.score, 0) / validationResults.length : 0,
@@ -1107,7 +1109,7 @@ export async function generateQuestions(params: any, retryCount = 0, preview?: P
       },
       cache_info: cacheInfo,
       debug: {
-        invalidQuestions: invalid.slice(0, 3)
+        invalidQuestions: invalid.slice(0, 3).map(item=>({issues:item.validation.issues}))
       }
     };
   } catch (error) {

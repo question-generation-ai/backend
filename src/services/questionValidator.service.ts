@@ -1,3 +1,4 @@
+import {checkOptions} from './academicValidation';
 import logger from '../utils/logger';
 
 export interface ValidationResult {
@@ -86,7 +87,7 @@ export class QuestionValidatorService {
     }
 
     // MCQ option length balance
-    if (type === 'multiple-choice' && question.options) {
+    if (type === 'multiple-choice' && Array.isArray(question.options) && question.options.every((o:unknown)=>typeof o==='string')) {
       const lengths = question.options.map((o: string) => o.length);
       const maxLen = Math.max(...lengths);
       const minLen = Math.min(...lengths);
@@ -167,6 +168,7 @@ export class QuestionValidatorService {
   private static validateOptions(question: any, type: string): ValidationResult['issues'] {
     const issues: ValidationResult['issues'] = [];
 
+    if(type==='multiple-choice'&&(!Array.isArray(question.options)||question.options.some((o:unknown)=>typeof o!=='string')))return [{severity:'critical',category:'Options',message:'Missing options',suggestion:'Provide four choices.'}];
     if (type !== 'multiple-choice' || !question.options) {
       return issues;
     }
@@ -219,18 +221,8 @@ export class QuestionValidatorService {
       }
     }
 
-    // Check if correct answer exists in options
-    const correctAnswer = question.correct_answer?.toLowerCase() || '';
-    const optionsText = options.map((o: string) => o.toLowerCase()).join(' ');
-
-    if (correctAnswer && !optionsText.includes(correctAnswer.substring(0, Math.min(10, correctAnswer.length)))) {
-      issues.push({
-        severity: 'critical',
-        category: 'Answer',
-        message: 'Correct answer does not match any option',
-        suggestion: 'Ensure the correct_answer field matches one of the options exactly'
-      });
-    }
+    const {error} = checkOptions(options,question.correct_answer)
+    if(error)issues.push({severity:'critical',category:'Options',message:error,suggestion:'Provide four distinct options and one exact answer.'})
 
     return issues;
   }
@@ -295,7 +287,7 @@ export class QuestionValidatorService {
   private static validateAnswer(question: any, type: string): ValidationResult['issues'] {
     const issues: ValidationResult['issues'] = [];
 
-    if (!question.correct_answer) {
+    if (question.correct_answer == null || String(question.correct_answer).trim()==='') {
       issues.push({
         severity: 'critical',
         category: 'Answer',

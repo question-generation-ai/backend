@@ -1,3 +1,8 @@
+// These fixtures test SVG rendering and provider retries in isolation.
+jest.mock('../src/services/academicValidation',()=>({
+  ...jest.requireActual('../src/services/academicValidation'),
+  moderate:jest.fn(async()=>[]),
+}))
 import request from 'supertest';
 import logger from '../src/utils/logger';
 import app from '../src/app';
